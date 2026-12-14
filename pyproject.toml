@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tool-budget"
+dynamic = ["version"]
+description = "Zero-dependency budgets for AI agent tool calls: call, cost and token limits per session, user and role, with loop detection."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "David Lee" }]
+keywords = ["ai-agent", "llm", "tool-calling", "mcp", "budget", "rate-limit", "cost-control", "loop-detection", "guardrails", "tooljigi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
+# No runtime dependencies: the standard library only.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/DavidLeeeee/tool-budget"
+Repository = "https://github.com/DavidLeeeee/tool-budget"
+Issues = "https://github.com/DavidLeeeee/tool-budget/issues"
+Changelog = "https://github.com/DavidLeeeee/tool-budget/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "coverage>=7.6",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.hatch.version]
+path = "src/tool_budget/_version.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["src/tool_budget", "tests", "examples", "README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tool_budget"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["tool_budget"]
+branch = true
+omit = ["src/tool_budget/__main__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", "@overload"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PT", "C4", "PIE", "RET", "TID"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PT011", "PT018", "TID252"]
+"examples/**" = ["S", "T201"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["tool_budget"]
+mypy_path = "src"

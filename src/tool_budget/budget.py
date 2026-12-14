@@ -1,0 +1,445 @@
+"""BudgetGate: call, cost and token limits per session and user, with loop detection."""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import inspect
+import json
+import logging
+import math
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any, Literal, TypeVar, cast
+
+from tool_budget.store import MemoryStore, UsageStore
+
+logger = logging.getLogger("tool_budget")
+F = TypeVar("F", bound=Callable[..., Any])
+
+LIMITS = (
+    "session_max_calls",
+    "session_max_cost",
+    "session_max_tokens",
+    "user_max_calls",
+    "user_max_cost",
+    "user_max_tokens",
+)
+_INT_LIMITS = frozenset({"session_max_calls", "session_max_tokens", "user_max_calls", "user_max_tokens"})
+_TOOL_KEYS = frozenset({"cost", "session_max_calls", "user_max_calls"})
+_TOP_KEYS = frozenset(
+    {*LIMITS, "repeat_limit", "warn_at", "ask_at", "default_cost", "count_failures", "tools", "roles"}
+)
+_SEP = "\x1f"
+_ANON = "\x00anonymous"
+WarningHook = Callable[[Any, str, float], object]
+
+
+class BudgetError(Exception):
+    """Raised by :meth:`BudgetGate.limit` when a call may not run."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class BudgetExceeded(BudgetError):
+    """A limit is used up, or the same call repeats too often."""
+
+
+class ApprovalRequired(BudgetError):
+    """Nearly at a limit: the call needs a human's approval (``ask``)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRule:
+    """Per-tool settings: the cost of one call and optional per-tool call caps."""
+
+    cost: float | None = None
+    session_max_calls: int | None = None
+    user_max_calls: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetCheck:
+    """Result of :meth:`BudgetGate.check_call`."""
+
+    verdict: Literal["allow", "ask", "deny"]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Principal:
+    id: str | None
+    roles: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Ctx:
+    tool: str
+    args: Mapping[str, Any] | None
+    principal: _Principal | None
+    session: str | None
+    phase: str = "call"
+
+
+@dataclass(frozen=True, slots=True)
+class _Outcome:
+    ok: bool
+
+
+def _number(where: str, value: object, *, integer: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{where} must be a number >= 0, got {value!r}")
+    if integer and not float(value).is_integer():
+        raise ValueError(f"{where} must be a whole number, got {value!r}")
+    return value
+
+
+def _optional(where: str, value: object, *, integer: bool = False) -> Any:
+    return None if value is None else _number(where, value, integer=integer)
+
+
+def _fraction(where: str, value: object) -> float:
+    number = _number(where, value)
+    if not 0 < number <= 1:
+        raise ValueError(f"{where} must be between 0 (exclusive) and 1, got {value!r}")
+    return number
+
+
+def _check_keys(where: str, section: Mapping[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(set(section) - allowed)
+    if unknown:
+        raise ValueError(f"{where}: unknown key(s) {unknown}; known: {sorted(allowed)}")
+
+
+def _args_digest(args: Mapping[str, Any] | None) -> str:
+    text = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), default=repr)
+    return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+def _key(*parts: str) -> str:
+    return _SEP.join(parts)
+
+
+def _fmt(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
+class BudgetGate:
+    """A gate that stops runaway agents.
+
+    * **Limits** per session and per user: number of calls, cost, tokens.
+    * **Per tool:** the cost of one call and optional call caps.
+    * **Loops:** the same tool with the same arguments more than ``repeat_limit`` times in a session.
+    * **Stages:** from ``warn_at`` of a limit a warning is logged, from ``ask_at`` the call needs
+      approval (``ask``), above 100% it is denied.
+
+    Usage is counted in :meth:`record` after each call. Missing session or user ids share one
+    anonymous bucket. Role overrides replace a limit; the most generous matching role wins.
+    """
+
+    name = "budget"
+    config_section = "budget"
+
+    def __init__(
+        self,
+        *,
+        session_max_calls: int | None = None,
+        session_max_cost: float | None = None,
+        session_max_tokens: int | None = None,
+        user_max_calls: int | None = None,
+        user_max_cost: float | None = None,
+        user_max_tokens: int | None = None,
+        repeat_limit: int | None = None,
+        warn_at: float = 0.8,
+        ask_at: float | None = 0.9,
+        default_cost: float = 0.0,
+        count_failures: bool = True,
+        tools: Mapping[str, ToolRule | Mapping[str, Any]] | None = None,
+        roles: Mapping[str, Mapping[str, Any]] | None = None,
+        store: UsageStore | None = None,
+        on_warning: WarningHook | None = None,
+    ) -> None:
+        given = locals()
+        self._limits: dict[str, float | None] = {
+            name: _optional(name, given[name], integer=name in _INT_LIMITS) for name in LIMITS
+        }
+        self._repeat_limit = None if repeat_limit is None else int(_number("repeat_limit", repeat_limit, integer=True))
+        self._warn_at = _fraction("warn_at", warn_at)
+        self._ask_at = None if ask_at is None else _fraction("ask_at", ask_at)
+        if self._ask_at is not None and self._ask_at < self._warn_at:
+            raise ValueError("ask_at must not be lower than warn_at")
+        self._default_cost = _number("default_cost", default_cost)
+        self._count_failures = bool(count_failures)
+        self._tools = {name: self._tool_rule(name, rule) for name, rule in (tools or {}).items()}
+        self._roles = {role: self._role_limits(role, values) for role, values in (roles or {}).items()}
+        self._store: UsageStore = store if store is not None else MemoryStore()
+        if on_warning is not None and not callable(on_warning):
+            raise TypeError("on_warning must be callable")
+        self._on_warning = on_warning
+        self._scope: ContextVar[_Ctx | None] = ContextVar(f"tool_budget_{id(self):x}", default=None)
+
+    @staticmethod
+    def _tool_rule(name: str, rule: ToolRule | Mapping[str, Any]) -> ToolRule:
+        if isinstance(rule, ToolRule):
+            values: Mapping[str, Any] = {k: getattr(rule, k) for k in _TOOL_KEYS}
+        elif isinstance(rule, Mapping):
+            _check_keys(f"[budget.tools.{name}]", rule, _TOOL_KEYS)
+            values = rule
+        else:
+            raise TypeError(f"tools[{name!r}] must be a table")
+        where = f"budget.tools.{name}"
+        return ToolRule(
+            cost=_optional(f"{where}.cost", values.get("cost")),
+            session_max_calls=_optional(f"{where}.session_max_calls", values.get("session_max_calls"), integer=True),
+            user_max_calls=_optional(f"{where}.user_max_calls", values.get("user_max_calls"), integer=True),
+        )
+
+    @staticmethod
+    def _role_limits(role: str, values: Mapping[str, Any]) -> dict[str, float]:
+        if not isinstance(values, Mapping):
+            raise TypeError(f"roles[{role!r}] must be a table")
+        _check_keys(f"[budget.roles.{role}]", values, frozenset(LIMITS))
+        return {k: _number(f"budget.roles.{role}.{k}", v, integer=k in _INT_LIMITS) for k, v in values.items()}
+
+    @classmethod
+    def from_config(cls, section: Mapping[str, Any], **kwargs: Any) -> BudgetGate:
+        """Build from the ``[budget]`` section of tooljigi.toml (or any mapping)."""
+        _check_keys("[budget]", section, _TOP_KEYS)
+        return cls(**dict(section), **kwargs)
+
+    # ------------------------------------------------------------------ helpers
+
+    def _limits_for(self, roles: Iterable[str]) -> dict[str, float | None]:
+        limits = dict(self._limits)
+        overrides = [self._roles[r] for r in roles if r in self._roles]
+        for name in LIMITS:
+            values = [o[name] for o in overrides if name in o]
+            if values:
+                limits[name] = max(values)
+        return limits
+
+    @staticmethod
+    def _who(ctx: Any) -> tuple[str, str, tuple[str, ...]]:
+        session = getattr(ctx, "session", None)
+        principal = getattr(ctx, "principal", None)
+        user = getattr(principal, "id", None)
+        roles = tuple(str(r) for r in (getattr(principal, "roles", None) or ()))
+        return (
+            session if isinstance(session, str) and session else _ANON,
+            user if isinstance(user, str) and user else _ANON,
+            roles,
+        )
+
+    def _cost(self, tool: str) -> float:
+        rule = self._tools.get(tool)
+        return rule.cost if rule is not None and rule.cost is not None else self._default_cost
+
+    def _warn(self, ctx: Any, label: str, fraction: float) -> None:
+        logger.warning("tool_budget: %s at %d%% (tool %r)", label, round(fraction * 100), getattr(ctx, "tool", None))
+        if self._on_warning is not None:
+            try:
+                self._on_warning(ctx, label, fraction)
+            except Exception:
+                logger.exception("tool_budget: on_warning failed")
+
+    # --------------------------------------------------------------- gate API
+
+    def check(self, ctx: Any) -> dict[str, str] | None:
+        """Gate contract: ``None`` (within budget), ``ask`` (nearly used) or ``deny``."""
+        if getattr(ctx, "phase", "call") != "call":
+            return None
+        tool = str(getattr(ctx, "tool", ""))
+        session, user, roles = self._who(ctx)
+        limits = self._limits_for(roles)
+        cost = self._cost(tool)
+        get = self._store.get
+        checks: list[tuple[str, float, float, float | None]] = [
+            ("session_max_calls", get(_key("s", session, "calls")), 1, limits["session_max_calls"]),
+            ("session_max_cost", get(_key("s", session, "cost")), cost, limits["session_max_cost"]),
+            ("session_max_tokens", get(_key("s", session, "tokens")), 0, limits["session_max_tokens"]),
+            ("user_max_calls", get(_key("u", user, "calls")), 1, limits["user_max_calls"]),
+            ("user_max_cost", get(_key("u", user, "cost")), cost, limits["user_max_cost"]),
+            ("user_max_tokens", get(_key("u", user, "tokens")), 0, limits["user_max_tokens"]),
+        ]
+        rule = self._tools.get(tool)
+        if rule is not None:
+            checks.append(
+                (f"{tool}.session_max_calls", get(_key("s", session, "tool", tool)), 1, rule.session_max_calls)
+            )
+            checks.append((f"{tool}.user_max_calls", get(_key("u", user, "tool", tool)), 1, rule.user_max_calls))
+
+        worst, worst_label = 0.0, ""
+        for label, used, add, limit in checks:
+            if limit is None:
+                continue
+            after = used + add
+            if after > limit or (add == 0 and used >= limit):
+                return {"verdict": "deny", "reason": f"budget_exceeded:{label} ({_fmt(used)}/{_fmt(limit)})"}
+            fraction = after / limit
+            if fraction > worst:
+                worst, worst_label = fraction, label
+
+        if self._repeat_limit is not None:
+            seen = get(_key("r", session, tool, _args_digest(getattr(ctx, "args", None))))
+            if seen >= self._repeat_limit:
+                return {"verdict": "deny", "reason": f"repeated_call:{tool} ({_fmt(seen)} identical calls)"}
+
+        if self._ask_at is not None and worst >= self._ask_at:
+            return {"verdict": "ask", "reason": f"budget_nearly_used:{worst_label} ({round(worst * 100)}%)"}
+        if worst >= self._warn_at:
+            self._warn(ctx, worst_label, worst)
+        return None
+
+    def record(self, ctx: Any, outcome: Any) -> None:
+        """Gate contract: count one finished call."""
+        if getattr(ctx, "phase", "call") != "call":
+            return
+        if not self._count_failures and not getattr(outcome, "ok", True):
+            return
+        tool = str(getattr(ctx, "tool", ""))
+        session, user, _ = self._who(ctx)
+        cost = self._cost(tool)
+        add = self._store.add
+        add(_key("s", session, "calls"), 1)
+        add(_key("u", user, "calls"), 1)
+        if cost:
+            add(_key("s", session, "cost"), cost)
+            add(_key("u", user, "cost"), cost)
+        add(_key("s", session, "tool", tool), 1)
+        add(_key("u", user, "tool", tool), 1)
+        add(_key("r", session, tool, _args_digest(getattr(ctx, "args", None))), 1)
+
+    # ------------------------------------------------------------- usage API
+
+    def add_usage(
+        self, *, tokens: int = 0, cost: float = 0.0, session: str | None = None, user: str | None = None
+    ) -> None:
+        """Count model usage (tokens, money) that did not come from a tool call."""
+        tokens = int(_number("tokens", tokens, integer=True))
+        cost = _number("cost", cost)
+        for scope, ident in (("s", session), ("u", user)):
+            bucket = ident if ident else _ANON
+            if tokens:
+                self._store.add(_key(scope, bucket, "tokens"), tokens)
+            if cost:
+                self._store.add(_key(scope, bucket, "cost"), cost)
+
+    def usage(self, *, session: str | None = None, user: str | None = None) -> dict[str, float]:
+        """Current counters for one session or one user."""
+        if (session is None) == (user is None):
+            raise ValueError("pass exactly one of session= or user=")
+        scope, ident = ("s", session) if session is not None else ("u", user)
+        return {name: self._store.get(_key(scope, str(ident), name)) for name in ("calls", "cost", "tokens")}
+
+    def reset(self, *, session: str | None = None, user: str | None = None) -> None:
+        """Forget the usage of one session and/or one user."""
+        if session is not None:
+            self._store.delete_prefix(_key("s", session) + _SEP)
+            self._store.delete_prefix(_key("r", session) + _SEP)
+        if user is not None:
+            self._store.delete_prefix(_key("u", user) + _SEP)
+
+    # -------------------------------------------------------- standalone API
+
+    def _ctx(
+        self, tool: str, args: Mapping[str, Any] | None, session: str | None, user: str | None, roles: Iterable[str]
+    ) -> _Ctx:
+        return _Ctx(tool, args, _Principal(user, tuple(roles)), session)
+
+    def check_call(
+        self,
+        tool: str,
+        args: Mapping[str, Any] | None = None,
+        *,
+        session: str | None = None,
+        user: str | None = None,
+        roles: Iterable[str] = (),
+    ) -> BudgetCheck:
+        """Check one call without tooljigi."""
+        result = self.check(self._ctx(tool, args, session, user, roles))
+        if result is None:
+            return BudgetCheck("allow", "within_budget")
+        return BudgetCheck(cast(Literal["ask", "deny"], result["verdict"]), result["reason"])
+
+    def record_call(
+        self,
+        tool: str,
+        args: Mapping[str, Any] | None = None,
+        *,
+        session: str | None = None,
+        user: str | None = None,
+        ok: bool = True,
+    ) -> None:
+        """Count one call without tooljigi."""
+        self.record(self._ctx(tool, args, session, user, ()), _Outcome(ok))
+
+    @contextmanager
+    def scope(
+        self, *, session: str | None = None, user: str | None = None, roles: Iterable[str] = ()
+    ) -> Iterator[None]:
+        """Who is calling, for functions decorated with :meth:`limit`."""
+        token = self._scope.set(_Ctx("", None, _Principal(user, tuple(roles)), session))
+        try:
+            yield
+        finally:
+            self._scope.reset(token)
+
+    def limit(self, func: F | None = None, /, *, name: str | None = None) -> Any:
+        """Decorator: check the budget before the call and count it after.
+
+        Raises :class:`BudgetExceeded` or :class:`ApprovalRequired` instead of running.
+        """
+        if func is None:
+            return lambda f: self._wrap(f, name)
+        return self._wrap(func, name)
+
+    def _before(self, tool: str, signature: inspect.Signature, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _Ctx:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = {k: v for k, v in bound.arguments.items() if k not in ("self", "cls")}
+        scope = self._scope.get()
+        principal = scope.principal if scope is not None else None
+        ctx = _Ctx(tool, values, principal, scope.session if scope is not None else None)
+        result = self.check(ctx)
+        if result is not None:
+            error = ApprovalRequired if result["verdict"] == "ask" else BudgetExceeded
+            raise error(result["reason"])
+        return ctx
+
+    def _wrap(self, func: F, name: str | None) -> F:
+        tool = name if name is not None else getattr(func, "__name__", None)
+        if not isinstance(tool, str) or not tool:
+            raise ValueError("cannot tell the tool name; pass name=")
+        signature = inspect.signature(func)
+
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                ctx = self._before(tool, signature, args, kwargs)
+                ok = False
+                try:
+                    result = await func(*args, **kwargs)
+                    ok = True
+                    return result
+                finally:
+                    self.record(ctx, _Outcome(ok))
+
+            return cast(F, async_wrapper)
+
+        @functools.wraps(func)
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            ctx = self._before(tool, signature, args, kwargs)
+            ok = False
+            try:
+                result = func(*args, **kwargs)
+                ok = True
+                return result
+            finally:
+                self.record(ctx, _Outcome(ok))
+
+        return cast(F, sync_wrapper)

@@ -1,0 +1,14 @@
+# tool-budget
+
+> Zero-dependency Python package that limits AI agent tool calls: calls, cost and tokens per session and user, per-tool costs and caps, role overrides, loop detection, and staged responses (warn 80%, ask 90%, deny over 100%). Works alone or as a tooljigi gate. Python 3.11+.
+
+Install: `pip install tool-budget`.
+
+- `BudgetGate(session_max_calls=, session_max_cost=, session_max_tokens=, user_max_calls=, user_max_cost=, user_max_tokens=, repeat_limit=, warn_at=0.8, ask_at=0.9, default_cost=0, count_failures=True, tools={name: {cost, session_max_calls, user_max_calls}}, roles={role: {limit: value}}, store=MemoryStore(), on_warning=fn)`.
+- Standalone: `with budget.scope(session=, user=, roles=):` + `@budget.limit` (raises `BudgetExceeded` or `ApprovalRequired`); or `check_call(tool, args, session=, user=, roles=) -> BudgetCheck(verdict, reason)` and `record_call(...)`.
+- `add_usage(tokens=, cost=, session=, user=)` for model usage; `usage(session=|user=)`; `reset(session=, user=)`.
+- tooljigi: `gates=[BudgetGate]` with a `[budget]` section (same keys; `[budget.tools.<name>]`, `[budget.roles.<role>]`). Gate returns None, ask or deny; never allow.
+
+## Docs
+
+- [README](https://github.com/DavidLeeeee/tool-budget/blob/main/README.md)

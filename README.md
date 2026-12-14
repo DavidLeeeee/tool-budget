@@ -1,0 +1,90 @@
+# tool-budget
+
+**Budgets for AI agent tool calls.** Limit calls, cost and tokens per session and per user, catch loops (the same call again and again), and slow down before the limit: warn at 80%, ask a human at 90%, deny above 100%. Zero runtime dependencies.
+
+[![PyPI](https://img.shields.io/pypi/v/tool-budget)](https://pypi.org/project/tool-budget/)
+[![Python](https://img.shields.io/pypi/pyversions/tool-budget)](https://pypi.org/project/tool-budget/)
+![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+```bash
+pip install tool-budget
+```
+
+Part of the [tooljigi](https://github.com/DavidLeeeee/tooljigi) family; works on its own.
+
+## Quick start
+
+```python
+from tool_budget import BudgetGate, BudgetExceeded
+
+budget = BudgetGate(
+    session_max_calls=50,
+    session_max_cost=2.0,                 # in your currency
+    repeat_limit=3,                       # 4th identical call in a session is denied
+    tools={"web_search": {"cost": 0.01}, "send_email": {"session_max_calls": 5}},
+)
+
+@budget.limit                             # check before, count after
+def web_search(query: str) -> str: ...
+
+with budget.scope(session="chat-42", user="alice"):
+    web_search("zero dependency python")  # raises BudgetExceeded / ApprovalRequired when over
+```
+
+Model usage comes from your LLM client, not from tools; report it so token and cost limits see it:
+
+```python
+budget.add_usage(tokens=1834, cost=0.004, session="chat-42", user="alice")
+```
+
+## Limits
+
+| Setting | Meaning |
+| --- | --- |
+| `session_max_calls` / `user_max_calls` | tool calls per session / per user |
+| `session_max_cost` / `user_max_cost` | sum of tool `cost` + `add_usage(cost=)` |
+| `session_max_tokens` / `user_max_tokens` | sum of `add_usage(tokens=)` |
+| `repeat_limit` | identical calls (same tool, same arguments) allowed per session |
+| `tools.<name>.cost` / `default_cost` | cost of one call |
+| `tools.<name>.session_max_calls` / `user_max_calls` | caps for one tool |
+| `roles.<role>.<limit>` | override for a role; the most generous matching role wins |
+| `warn_at` (0.8) / `ask_at` (0.9, `None` = never ask) | the stages before 100% |
+
+Calls without a session or user id share one anonymous bucket, so a missing id never means "no limit".
+
+## With tooljigi
+
+```toml
+# tooljigi.toml
+[budget]
+session_max_calls = 50
+repeat_limit = 3
+
+[budget.tools.web_search]
+cost = 0.01
+
+[budget.roles.admin]
+session_max_calls = 200
+```
+
+```python
+from tooljigi import Jigi
+from tool_budget import BudgetGate
+
+jigi = Jigi.from_file("tooljigi.toml", gates=[..., BudgetGate])
+```
+
+The gate never grants access by itself (it abstains or restricts). Its `ask` goes to your approver, for example [tool-approve](https://github.com/DavidLeeeee/tool-approve). Warnings go to the `tool_budget` logger and to `on_warning=`.
+
+## Notes
+
+- Usage is counted **after** each call (`record`), so calls running at the same moment can pass a limit by a few.
+- The default store lives in memory. For several processes, implement `UsageStore` (`get`, atomic `add`, `delete_prefix`) on Redis or a database.
+- `count_failures=False` stops counting calls that raised.
+
+OWASP Top 10 for Agentic Applications: **ASI08** (cascading failures: runaway loops) and **ASI02** (tool misuse: costly APIs).
+
+## License
+
+[Apache-2.0](LICENSE)
