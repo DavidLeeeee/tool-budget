@@ -277,3 +277,125 @@ def test_limit_decorator_async() -> None:
                 await fetch("y")
 
     asyncio.run(main())
+
+
+# ----------------------------------------------------------- admit (tooljigi 0.3+)
+
+
+@dataclass
+class RunOutcome:
+    ok: bool = True
+    ran: bool = True
+
+
+def test_check_has_no_side_effects() -> None:
+    warned: list[str] = []
+    gate = BudgetGate(session_max_calls=10, on_warning=lambda ctx, label, f: warned.append(label))
+    for _ in range(8):
+        gate.record_call("search", session="s1", user="u1")
+    for _ in range(5):
+        gate.check(Ctx())
+    assert warned == ["session_max_calls"]  # from the 8th record, never from check
+    assert gate.usage(session="s1")["calls"] == 8
+
+
+def test_concurrent_calls_cannot_pass_a_limit_together() -> None:
+    gate = BudgetGate(session_max_calls=10, ask_at=None)
+    admitted: list[Any] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(8)
+
+    def worker() -> None:
+        barrier.wait()
+        for i in range(5):
+            ctx = Ctx(args={"i": threading.get_ident(), "n": i})
+            if gate.check(ctx) is None and gate.admit(ctx) is None:
+                with lock:
+                    admitted.append(ctx)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(admitted) == 10
+    assert gate.usage(session="s1")["calls"] == 10
+    for ctx in admitted:
+        gate.record(ctx, RunOutcome())
+    assert gate.usage(session="s1")["calls"] == 10  # admitted calls are not counted twice
+
+
+def test_admit_denies_and_rolls_back() -> None:
+    gate = BudgetGate(session_max_calls=1, user_max_cost=5, default_cost=3, ask_at=None)
+    first = Ctx()
+    assert gate.admit(first) is None
+    assert gate.admit(Ctx()) == {"verdict": "deny", "reason": "budget_exceeded:session_max_calls (1/1)"}
+    assert gate.usage(session="s1") == {"calls": 1, "cost": 3, "tokens": 0}
+    other = Ctx(session="s2")
+    assert gate.admit(other) == {"verdict": "deny", "reason": "budget_exceeded:user_max_cost (3/5)"}
+    assert gate.usage(user="u1")["cost"] == 3
+
+
+def test_admit_checks_tokens_and_repeats() -> None:
+    gate = BudgetGate(session_max_tokens=10, repeat_limit=2, ask_at=None)
+    same = {"q": "x"}
+    assert gate.admit(Ctx(args=same)) is None
+    assert gate.admit(Ctx(args=same)) is None
+    assert gate.admit(Ctx(args=same)) == {"verdict": "deny", "reason": "repeated_call:search (2 identical calls)"}
+    gate.add_usage(tokens=10, session="s1")
+    assert gate.admit(Ctx(args={"q": "y"})) == {
+        "verdict": "deny",
+        "reason": "budget_exceeded:session_max_tokens (10/10)",
+    }
+    assert gate.admit(Ctx(phase="list")) is None
+
+
+def test_record_releases_calls_that_did_not_run_or_failed() -> None:
+    gate = BudgetGate(session_max_calls=5, count_failures=False)
+    stopped, failed, done = Ctx(), Ctx(), Ctx()
+    for ctx in (stopped, failed, done):
+        assert gate.admit(ctx) is None
+    assert gate.usage(session="s1")["calls"] == 3
+    gate.record(stopped, RunOutcome(ok=False, ran=False))
+    gate.record(failed, RunOutcome(ok=False))
+    gate.record(done, RunOutcome())
+    assert gate.usage(session="s1")["calls"] == 1
+    counting = BudgetGate(session_max_calls=5)
+    failing = Ctx()
+    counting.admit(failing)
+    counting.record(failing, RunOutcome(ok=False))
+    assert counting.usage(session="s1")["calls"] == 1
+
+
+def test_admit_warns_after_counting() -> None:
+    warned: list[tuple[str, float]] = []
+    gate = BudgetGate(session_max_calls=10, on_warning=lambda ctx, label, f: warned.append((label, f)))
+    for i in range(10):
+        ctx = Ctx(args={"i": i})
+        if gate.check(ctx) is None or i >= 8:
+            assert gate.admit(ctx) is None
+    assert warned == [("session_max_calls", 0.8)]
+    never_ask = BudgetGate(
+        session_max_calls=2, warn_at=0.5, ask_at=None, on_warning=lambda c, label, f: warned.append((label, f))
+    )
+    never_ask.admit(Ctx())
+    assert warned[-1] == ("session_max_calls", 0.5)
+
+
+def test_scopes_of_two_gates_are_independent() -> None:
+    a = BudgetGate(session_max_calls=1, ask_at=None)
+    b = BudgetGate(session_max_calls=1, ask_at=None)
+
+    @a.limit
+    def fa() -> None:
+        return None
+
+    @b.limit
+    def fb() -> None:
+        return None
+
+    with a.scope(session="x"), b.scope(session="y"):
+        fa()
+        fb()
+    assert a.usage(session="x")["calls"] == 1 and a.usage(session="y")["calls"] == 0
+    assert b.usage(session="y")["calls"] == 1

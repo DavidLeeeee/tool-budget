@@ -75,11 +75,11 @@ from tool_budget import BudgetGate
 jigi = Jigi.from_file("tooljigi.toml", gates=[..., BudgetGate])
 ```
 
-The gate never grants access by itself (it abstains or restricts). Its `ask` goes to your approver, for example [tool-approve](https://github.com/DavidLeeeee/tool-approve). Warnings go to the `tool_budget` logger and to `on_warning=`.
+The gate never grants access by itself (it abstains or restricts). Its `ask` goes to your approver, for example [tool-approve](https://github.com/DavidLeeeee/tool-approve). Warnings go to the `tool_budget` logger and to `on_warning=` when a call is counted (`check` itself never has side effects).
 
 ## Notes
 
-- Usage is counted **after** each call (`record`), so calls running at the same moment can pass a limit by a few.
+- With tooljigi 0.3+ (and with `@limit`), a call is counted right before it runs (`admit`): the counters are increased first and checked after, so calls running at the same moment cannot pass a limit together (with a store whose `add` is atomic, like the default one or Redis `INCRBYFLOAT`). With an older tooljigi, usage is counted after each call (`record`) and concurrent calls can pass a limit by a few.
 - The default store lives in memory. For several processes, implement `UsageStore` (`get`, atomic `add`, `delete_prefix`) on Redis or a database.
 - `count_failures=False` stops counting calls that raised.
 

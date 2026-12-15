@@ -5,13 +5,16 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
+import itertools
 import json
 import logging
 import math
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Literal, TypeVar, cast
 
 from tool_budget.store import MemoryStore, UsageStore
@@ -35,6 +38,12 @@ _TOP_KEYS = frozenset(
 _SEP = "\x1f"
 _ANON = "\x00anonymous"
 WarningHook = Callable[[Any, str, float], object]
+Increment = tuple[str, float]
+
+# One module-level ContextVar for every BudgetGate (the Python docs advise against one per
+# instance: a context keeps each alive). Each gate owns one key in the mapping it holds.
+_SCOPES: ContextVar[Mapping[int, Any]] = ContextVar("tool_budget_scopes", default=MappingProxyType({}))
+_KEYS = itertools.count()
 
 
 class BudgetError(Exception):
@@ -137,8 +146,12 @@ class BudgetGate:
     * **Stages:** from ``warn_at`` of a limit a warning is logged, from ``ask_at`` the call needs
       approval (``ask``), above 100% it is denied.
 
-    Usage is counted in :meth:`record` after each call. Missing session or user ids share one
-    anonymous bucket. Role overrides replace a limit; the most generous matching role wins.
+    :meth:`check` only reads. With tooljigi 0.3+ a call is counted in :meth:`admit`, right before
+    it runs, by adding first and then checking the new totals (rolled back if over a limit), so
+    calls running at the same time cannot all slip under a limit. :meth:`record` then keeps or
+    releases that count. With a combiner that has no ``admit`` step the call is counted in
+    :meth:`record`, as before. Missing session or user ids share one anonymous bucket. Role
+    overrides replace a limit; the most generous matching role wins.
     """
 
     name = "budget"
@@ -180,7 +193,9 @@ class BudgetGate:
         if on_warning is not None and not callable(on_warning):
             raise TypeError("on_warning must be callable")
         self._on_warning = on_warning
-        self._scope: ContextVar[_Ctx | None] = ContextVar(f"tool_budget_{id(self):x}", default=None)
+        self._key = next(_KEYS)
+        self._admitted: dict[int, tuple[Increment, ...]] = {}
+        self._admitted_lock = threading.Lock()
 
     @staticmethod
     def _tool_rule(name: str, rule: ToolRule | Mapping[str, Any]) -> ToolRule:
@@ -246,40 +261,76 @@ class BudgetGate:
             except Exception:
                 logger.exception("tool_budget: on_warning failed")
 
-    # --------------------------------------------------------------- gate API
-
-    def check(self, ctx: Any) -> dict[str, str] | None:
-        """Gate contract: ``None`` (within budget), ``ask`` (nearly used) or ``deny``."""
-        if getattr(ctx, "phase", "call") != "call":
-            return None
+    def _limit_checks(self, ctx: Any) -> tuple[str, str, list[tuple[str, str, float, float | None]]]:
+        """(tool, session) and every limit as (label, counter key, what one call adds, limit)."""
         tool = str(getattr(ctx, "tool", ""))
         session, user, roles = self._who(ctx)
         limits = self._limits_for(roles)
         cost = self._cost(tool)
-        get = self._store.get
-        checks: list[tuple[str, float, float, float | None]] = [
-            ("session_max_calls", get(_key("s", session, "calls")), 1, limits["session_max_calls"]),
-            ("session_max_cost", get(_key("s", session, "cost")), cost, limits["session_max_cost"]),
-            ("session_max_tokens", get(_key("s", session, "tokens")), 0, limits["session_max_tokens"]),
-            ("user_max_calls", get(_key("u", user, "calls")), 1, limits["user_max_calls"]),
-            ("user_max_cost", get(_key("u", user, "cost")), cost, limits["user_max_cost"]),
-            ("user_max_tokens", get(_key("u", user, "tokens")), 0, limits["user_max_tokens"]),
+        checks: list[tuple[str, str, float, float | None]] = [
+            ("session_max_calls", _key("s", session, "calls"), 1, limits["session_max_calls"]),
+            ("session_max_cost", _key("s", session, "cost"), cost, limits["session_max_cost"]),
+            ("session_max_tokens", _key("s", session, "tokens"), 0, limits["session_max_tokens"]),
+            ("user_max_calls", _key("u", user, "calls"), 1, limits["user_max_calls"]),
+            ("user_max_cost", _key("u", user, "cost"), cost, limits["user_max_cost"]),
+            ("user_max_tokens", _key("u", user, "tokens"), 0, limits["user_max_tokens"]),
         ]
         rule = self._tools.get(tool)
         if rule is not None:
-            checks.append(
-                (f"{tool}.session_max_calls", get(_key("s", session, "tool", tool)), 1, rule.session_max_calls)
-            )
-            checks.append((f"{tool}.user_max_calls", get(_key("u", user, "tool", tool)), 1, rule.user_max_calls))
+            checks.append((f"{tool}.session_max_calls", _key("s", session, "tool", tool), 1, rule.session_max_calls))
+            checks.append((f"{tool}.user_max_calls", _key("u", user, "tool", tool), 1, rule.user_max_calls))
+        return tool, session, checks
 
+    def _increments(self, ctx: Any) -> tuple[Increment, ...]:
+        """The counters one finished call adds to."""
+        tool = str(getattr(ctx, "tool", ""))
+        session, user, _ = self._who(ctx)
+        cost = self._cost(tool)
+        adds: list[Increment] = [(_key("s", session, "calls"), 1), (_key("u", user, "calls"), 1)]
+        if cost:
+            adds += [(_key("s", session, "cost"), cost), (_key("u", user, "cost"), cost)]
+        adds += [
+            (_key("s", session, "tool", tool), 1),
+            (_key("u", user, "tool", tool), 1),
+            (_key("r", session, tool, _args_digest(getattr(ctx, "args", None))), 1),
+        ]
+        return tuple(adds)
+
+    def _worst(
+        self, checks: list[tuple[str, str, float, float | None]], value: Callable[[str], float]
+    ) -> tuple[float, str]:
+        worst, label = 0.0, ""
+        for name, key, add, limit in checks:
+            if limit:
+                fraction = value(key) / limit if add else 0.0
+                if fraction > worst:
+                    worst, label = fraction, name
+        return worst, label
+
+    def _warn_if_near(self, ctx: Any) -> None:
+        """Warn once usage (counted already) reaches ``warn_at`` but not yet the ``ask`` stage."""
+        _, _, checks = self._limit_checks(ctx)
+        worst, label = self._worst(checks, self._store.get)
+        if worst >= self._warn_at and (self._ask_at is None or worst < self._ask_at) and worst <= 1:
+            self._warn(ctx, label, worst)
+
+    # --------------------------------------------------------------- gate API
+
+    def check(self, ctx: Any) -> dict[str, str] | None:
+        """Gate contract: ``None`` (within budget), ``ask`` (nearly used) or ``deny``. Only reads."""
+        if getattr(ctx, "phase", "call") != "call":
+            return None
+        tool, session, checks = self._limit_checks(ctx)
+        get = self._store.get
         worst, worst_label = 0.0, ""
-        for label, used, add, limit in checks:
+        for label, key, add, limit in checks:
             if limit is None:
                 continue
+            used = get(key)
             after = used + add
             if after > limit or (add == 0 and used >= limit):
                 return {"verdict": "deny", "reason": f"budget_exceeded:{label} ({_fmt(used)}/{_fmt(limit)})"}
-            fraction = after / limit
+            fraction = after / limit if limit else 1.0
             if fraction > worst:
                 worst, worst_label = fraction, label
 
@@ -290,28 +341,69 @@ class BudgetGate:
 
         if self._ask_at is not None and worst >= self._ask_at:
             return {"verdict": "ask", "reason": f"budget_nearly_used:{worst_label} ({round(worst * 100)}%)"}
-        if worst >= self._warn_at:
-            self._warn(ctx, worst_label, worst)
+        return None
+
+    def admit(self, ctx: Any) -> dict[str, str] | None:
+        """Gate contract (tooljigi 0.3+): count the call right before it runs, atomically.
+
+        Every counter is increased first and the new totals are checked afterwards; if one is
+        over its limit the increases are taken back and the call is denied. With an atomic
+        ``UsageStore.add`` (the default store, Redis ``INCRBYFLOAT``, ...) calls running at the
+        same time can never push usage past a limit together.
+        """
+        if getattr(ctx, "phase", "call") != "call":
+            return None
+        tool, _, checks = self._limit_checks(ctx)
+        increments = self._increments(ctx)
+        totals: dict[str, float] = {}
+        done: list[Increment] = []
+        for key, amount in increments:
+            totals[key] = self._store.add(key, amount)
+            done.append((key, amount))
+
+        def total(key: str) -> float:
+            return totals[key] if key in totals else self._store.get(key)
+
+        problem: str | None = None
+        for label, key, add, limit in checks:
+            if limit is None:
+                continue
+            value = total(key)
+            if (add and value > limit) or (not add and value >= limit):
+                problem = f"budget_exceeded:{label} ({_fmt(value - add)}/{_fmt(limit)})"
+                break
+        if problem is None and self._repeat_limit is not None:
+            seen = totals[increments[-1][0]]
+            if seen > self._repeat_limit:
+                problem = f"repeated_call:{tool} ({_fmt(seen - 1)} identical calls)"
+        if problem is not None:
+            for key, amount in done:
+                self._store.add(key, -amount)
+            return {"verdict": "deny", "reason": problem}
+        with self._admitted_lock:
+            self._admitted[id(ctx)] = increments
+        worst, label = self._worst(checks, total)
+        if worst >= self._warn_at and (self._ask_at is None or worst < self._ask_at):
+            self._warn(ctx, label, worst)
         return None
 
     def record(self, ctx: Any, outcome: Any) -> None:
-        """Gate contract: count one finished call."""
+        """Gate contract: keep the count of a finished call (or release it if the call did not run)."""
         if getattr(ctx, "phase", "call") != "call":
             return
-        if not self._count_failures and not getattr(outcome, "ok", True):
+        with self._admitted_lock:
+            admitted = self._admitted.pop(id(ctx), None)
+        ok = getattr(outcome, "ok", True)
+        if admitted is not None:
+            if getattr(outcome, "ran", True) is False or (not self._count_failures and not ok):
+                for key, amount in admitted:
+                    self._store.add(key, -amount)
             return
-        tool = str(getattr(ctx, "tool", ""))
-        session, user, _ = self._who(ctx)
-        cost = self._cost(tool)
-        add = self._store.add
-        add(_key("s", session, "calls"), 1)
-        add(_key("u", user, "calls"), 1)
-        if cost:
-            add(_key("s", session, "cost"), cost)
-            add(_key("u", user, "cost"), cost)
-        add(_key("s", session, "tool", tool), 1)
-        add(_key("u", user, "tool", tool), 1)
-        add(_key("r", session, tool, _args_digest(getattr(ctx, "args", None))), 1)
+        if not self._count_failures and not ok:
+            return
+        for key, amount in self._increments(ctx):
+            self._store.add(key, amount)
+        self._warn_if_near(ctx)
 
     # ------------------------------------------------------------- usage API
 
@@ -382,11 +474,13 @@ class BudgetGate:
         self, *, session: str | None = None, user: str | None = None, roles: Iterable[str] = ()
     ) -> Iterator[None]:
         """Who is calling, for functions decorated with :meth:`limit`."""
-        token = self._scope.set(_Ctx("", None, _Principal(user, tuple(roles)), session))
+        token = _SCOPES.set(
+            MappingProxyType({**_SCOPES.get(), self._key: _Ctx("", None, _Principal(user, tuple(roles)), session)})
+        )
         try:
             yield
         finally:
-            self._scope.reset(token)
+            _SCOPES.reset(token)
 
     def limit(self, func: F | None = None, /, *, name: str | None = None) -> Any:
         """Decorator: check the budget before the call and count it after.
@@ -401,10 +495,10 @@ class BudgetGate:
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
         values = {k: v for k, v in bound.arguments.items() if k not in ("self", "cls")}
-        scope = self._scope.get()
+        scope: _Ctx | None = _SCOPES.get().get(self._key)
         principal = scope.principal if scope is not None else None
         ctx = _Ctx(tool, values, principal, scope.session if scope is not None else None)
-        result = self.check(ctx)
+        result = self.check(ctx) or self.admit(ctx)
         if result is not None:
             error = ApprovalRequired if result["verdict"] == "ask" else BudgetExceeded
             raise error(result["reason"])
