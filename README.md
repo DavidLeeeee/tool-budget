@@ -51,10 +51,11 @@ budget.add_usage(tokens=1834, cost=0.004, session="chat-42", user="alice")
 | `roles.<role>.<limit>` | replaces the default for callers holding that role (it may be lower, to restrict a role); if several of a caller's roles set the same limit, the highest wins; roles without an override do not count |
 | `user_window` | seconds (e.g. `86400`): the `user_*` limits count per window (fixed windows on the UTC clock) instead of forever |
 | `warn_at` (0.8) / `ask_at` (0.9, `None` = never ask) | the stages before 100% |
+| `missing_ids` (`"deny"`) | a call without the id a limit needs: `"deny"` it, or `"shared"` (one bucket for every such call) |
 
-Reasons: `budget_exceeded:<limit> (<used>/<limit>)` (deny), `budget_nearly_used:<limit> (<percent>%)` (`ask`), `repeated_call:<tool> (<n> identical calls)` (deny).
+Reasons: `budget_exceeded:<limit> (<used>/<limit>)` (deny), `budget_nearly_used:<limit> (<percent>%)` (`ask`), `repeated_call:<tool> (<n> identical calls)` (deny), `budget_no_session` / `budget_no_user` (deny: a session or user limit applies, but the call has no such id).
 
-Calls without a session or user id share one anonymous bucket, so a missing id never means "no limit". Ids are escaped in counter keys, so no session, user or tool name can reach another counter. `repeat_limit` counts the same tool with the same arguments in any key order (also when tooljigi passes them as a read-only mapping); it must be at least 1.
+**A missing id is denied, not shared.** If a session limit or `repeat_limit` applies and the call has no session id, or a user limit applies and the caller has no id, the call is denied: one shared bucket would let any caller use up everyone's budget. `missing_ids = "shared"` restores the shared bucket for single-user tools. The session id must come from your server (with tooljigi: the LangGraph `thread_id`, or `session_from=` in an adapter); a client that can choose its session id can start new sessions, so pair session limits with `user_*` limits. Ids are escaped in counter keys, so no session, user or tool name can reach another counter. `repeat_limit` counts the same tool with the same arguments in any key order (also when tooljigi passes them as a read-only mapping); it must be at least 1.
 
 ## With tooljigi
 

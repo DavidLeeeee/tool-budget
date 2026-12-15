@@ -46,6 +46,7 @@ _TOP_KEYS = frozenset(
         "store",
         "session_idle_ttl",
         "user_window",
+        "missing_ids",
     }
 )
 _SWEEP_EVERY = 60.0
@@ -186,7 +187,12 @@ class BudgetGate:
     it runs, by adding first and then checking the new totals (rolled back if over a limit), so
     calls running at the same time cannot all slip under a limit. :meth:`record` then keeps or
     releases that count. With a combiner that has no ``admit`` step the call is counted in
-    :meth:`record`, as before. Missing session or user ids share one anonymous bucket.
+    :meth:`record`, as before.
+
+    A call with no session id is denied (``budget_no_session``) when a session limit or
+    ``repeat_limit`` applies to it, and a caller with no user id is denied (``budget_no_user``)
+    when a user limit applies: otherwise every such call would share one bucket, so one caller
+    could use up everyone's budget. ``missing_ids="shared"`` restores the shared bucket.
 
     A role override replaces the default limit for callers holding that role (it may be lower,
     to restrict a role); when several of a caller's roles override the same limit, the highest
@@ -217,6 +223,7 @@ class BudgetGate:
         on_warning: WarningHook | None = None,
         session_idle_ttl: float | None = 86400.0,
         user_window: float | None = None,
+        missing_ids: str = "deny",
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
@@ -245,6 +252,9 @@ class BudgetGate:
         if user_window is not None and _number("user_window", user_window) < 1:
             raise ValueError("user_window must be at least 1 second")
         self._user_window = user_window
+        if missing_ids not in ("deny", "shared"):
+            raise ValueError(f"missing_ids must be 'deny' or 'shared', got {missing_ids!r}")
+        self._shared_missing = missing_ids == "shared"
         self._wall_clock = wall_clock
         self._clock = clock
         self._last_sweep = clock()
@@ -348,6 +358,18 @@ class BudgetGate:
             checks.append((f"{tool}.user_max_calls", _key(scope, uid, "tool", name), 1, rule.user_max_calls))
         return tool, session, checks
 
+    def _missing(self, ctx: Any, checks: list[tuple[str, str, float, float | None]]) -> str | None:
+        """``budget_no_session`` / ``budget_no_user`` if a limit applies to an id the call lacks."""
+        if self._shared_missing:
+            return None
+        session, user, _ = self._who(ctx)
+        limited = {label.rsplit(".", 1)[-1].split("_", 1)[0] for label, _, _, limit in checks if limit is not None}
+        if session == _ANON and ("session" in limited or self._repeat_limit is not None):
+            return "budget_no_session"
+        if user == _ANON and "user" in limited:
+            return "budget_no_user"
+        return None
+
     def _increments(self, ctx: Any) -> tuple[Increment, ...]:
         """The counters one finished call adds to."""
         tool = str(getattr(ctx, "tool", ""))
@@ -416,6 +438,9 @@ class BudgetGate:
         if getattr(ctx, "phase", "call") != "call":
             return None
         tool, session, checks = self._limit_checks(ctx)
+        missing = self._missing(ctx, checks)
+        if missing is not None:
+            return {"verdict": "deny", "reason": missing}
         get = self._store.get
         worst, worst_label = 0.0, ""
         for label, key, add, limit in checks:
@@ -449,6 +474,9 @@ class BudgetGate:
         if getattr(ctx, "phase", "call") != "call":
             return None
         tool, _, checks = self._limit_checks(ctx)
+        missing = self._missing(ctx, checks)
+        if missing is not None:
+            return {"verdict": "deny", "reason": missing}
         increments = self._increments(ctx)
         totals: dict[str, float] = {}
         done: list[Increment] = []

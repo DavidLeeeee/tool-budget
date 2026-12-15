@@ -6,12 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [1.0.0rc1] - 2026-12-15
-
-Release candidate for 1.0.0 (install with `pip install --pre`).
+## [1.0.0] - 2026-12-15
 
 ### Security
 
+- Calls without a session id (or callers without a user id) shared one anonymous bucket. Behind an
+  adapter that sets no session that bucket was the whole server: one caller could use up everyone's
+  session budget, and one caller's calls counted as repeats of another's. Such calls are now denied
+  when a limit needs the missing id (`budget_no_session`, `budget_no_user`); `missing_ids = "shared"`
+  restores the bucket.
 - Through tooljigi 0.3 the repeat check hashed arguments with `repr` (tooljigi passed a read-only
   mapping JSON could not encode), so the same call with its keys in another order slipped past
   `repeat_limit`. Arguments are now turned into plain JSON first (tooljigi 1.0 also passes a dict).
@@ -70,7 +73,7 @@ From 1.0.0 this package follows Semantic Versioning; see "Stability" in the READ
 - Standalone use without tooljigi: `check_call()`, `record_call()`, `scope()` and the `@limit` decorator.
 - `UsageStore` protocol with a thread-safe in-memory default.
 
-[Unreleased]: https://github.com/DavidLeeeee/tool-budget/compare/v1.0.0rc1...HEAD
-[1.0.0rc1]: https://github.com/DavidLeeeee/tool-budget/compare/v0.2.0...v1.0.0rc1
+[Unreleased]: https://github.com/DavidLeeeee/tool-budget/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/DavidLeeeee/tool-budget/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/DavidLeeeee/tool-budget/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DavidLeeeee/tool-budget/releases/tag/v0.1.0

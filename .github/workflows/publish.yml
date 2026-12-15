@@ -32,6 +32,11 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -q
       - run: uv build
+      - name: Test the built wheel, not the source tree
+        run: |
+          uv pip install --reinstall --no-deps dist/*.whl
+          uv run --no-sync python -c "import tool_budget; assert 'site-packages' in tool_budget.__file__, tool_budget.__file__"
+          uv run --no-sync pytest -q -p no:cacheprovider
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

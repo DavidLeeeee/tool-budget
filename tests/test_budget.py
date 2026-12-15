@@ -106,7 +106,7 @@ def test_cost_and_tool_rules() -> None:
 
 
 def test_tokens_and_add_usage() -> None:
-    gate = BudgetGate(session_max_tokens=1000, user_max_cost=2, ask_at=None)
+    gate = BudgetGate(session_max_tokens=1000, user_max_cost=2, ask_at=None, missing_ids="shared")
     gate.add_usage(tokens=999, session="s1", user="u1")
     assert gate.check(Ctx()) is None
     gate.add_usage(tokens=1, session="s1")
@@ -230,7 +230,7 @@ def test_standalone_check_and_record() -> None:
 
 
 def test_limit_decorator_sync() -> None:
-    gate = BudgetGate(session_max_calls=2, repeat_limit=5, ask_at=1.0)
+    gate = BudgetGate(session_max_calls=2, repeat_limit=5, ask_at=1.0, missing_ids="shared")
 
     class Service:
         @gate.limit(name="svc.find")
@@ -247,7 +247,7 @@ def test_limit_decorator_sync() -> None:
         assert asked.value.reason.startswith("budget_nearly_used")
     assert gate.usage(session="s")["calls"] == 1
 
-    strict = BudgetGate(session_max_calls=2, ask_at=None)
+    strict = BudgetGate(session_max_calls=2, ask_at=None, missing_ids="shared")
 
     @strict.limit
     def boom() -> None:

@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [{ name = "David Lee" }]
 keywords = ["ai-agent", "llm", "tool-calling", "mcp", "budget", "rate-limit", "cost-control", "loop-detection", "guardrails", "tooljigi"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",

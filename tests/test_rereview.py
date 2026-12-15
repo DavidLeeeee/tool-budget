@@ -78,7 +78,7 @@ def test_ids_with_the_separator_stay_apart() -> None:
     for name in ("a%b", "a@b", "a\x00anonymous", "\x00anonymous"):
         assert gate.usage(session=name)["calls"] == 0
     assert call(gate, Ctx(session="\x00anonymous")) is None  # not the anonymous bucket
-    assert call(gate, Ctx(session=None)) is None
+    assert call(gate, Ctx(session=None)) == {"verdict": "deny", "reason": "budget_no_session"}
     assert gate.usage(session="\x00anonymous")["calls"] == 1
 
 
@@ -184,3 +184,45 @@ def test_redis_store() -> None:
     with pytest.raises(ValueError, match="key_ttl"):
         RedisStore(client, key_ttl=0)
     assert RedisStore(client).add("b", 1) == 1 and "tool-budget:b" not in client.ttl
+
+
+# ------------------------------------------------- 1.0.0: missing ids do not share one bucket
+
+
+def test_a_missing_session_is_denied_when_a_session_limit_applies() -> None:
+    gate = BudgetGate(session_max_calls=5, ask_at=None)
+    assert call(gate, Ctx(session=None)) == {"verdict": "deny", "reason": "budget_no_session"}
+    assert gate.admit(Ctx(session=None)) == {"verdict": "deny", "reason": "budget_no_session"}
+    assert call(gate, Ctx(session="s1")) is None
+
+
+def test_a_missing_session_is_denied_for_repeat_detection() -> None:
+    gate = BudgetGate(repeat_limit=3, ask_at=None)
+    assert call(gate, Ctx(session=None)) == {"verdict": "deny", "reason": "budget_no_session"}
+
+
+def test_a_missing_user_is_denied_when_a_user_limit_applies() -> None:
+    gate = BudgetGate(user_max_calls=5, ask_at=None)
+    assert call(gate, Ctx(session="s", principal=Principal(None, ()))) == {
+        "verdict": "deny",
+        "reason": "budget_no_user",
+    }
+    assert call(gate, Ctx(session="s", principal=None)) == {"verdict": "deny", "reason": "budget_no_user"}
+    assert call(gate, Ctx(session="s")) is None
+
+
+def test_ids_are_not_needed_for_limits_that_do_not_apply() -> None:
+    per_tool = BudgetGate(tools={"search": {"user_max_calls": 1}}, ask_at=None)
+    assert call(per_tool, Ctx(session=None)) is None  # a user limit only: the session does not matter
+    assert call(per_tool, Ctx(tool="other", principal=None)) is None  # no limit for this tool
+    assert call(per_tool, Ctx(principal=None)) == {"verdict": "deny", "reason": "budget_no_user"}
+    assert call(BudgetGate(ask_at=None), Ctx(session=None, principal=None)) is None
+
+
+def test_shared_missing_ids_keep_one_bucket() -> None:
+    gate = BudgetGate(session_max_calls=1, ask_at=None, missing_ids="shared")
+    assert call(gate, Ctx(session=None)) is None
+    assert call(gate, Ctx(session=None))["reason"].startswith("budget_exceeded")  # type: ignore[index]
+    with pytest.raises(ValueError, match="missing_ids"):
+        BudgetGate(missing_ids="maybe")
+    assert BudgetGate.from_config({"missing_ids": "shared", "session_max_calls": 1}) is not None
