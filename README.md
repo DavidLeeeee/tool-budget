@@ -80,10 +80,15 @@ The gate never grants access by itself (it abstains or restricts). Its `ask` goe
 ## Notes
 
 - With tooljigi 0.3+ (and with `@limit`), a call is counted right before it runs (`admit`): the counters are increased first and checked after, so calls running at the same moment cannot pass a limit together (with a store whose `add` is atomic, like the default one or Redis `INCRBYFLOAT`). With an older tooljigi, usage is counted after each call (`record`) and concurrent calls can pass a limit by a few.
-- The default store lives in memory. For several processes, implement `UsageStore` (`get`, atomic `add`, `delete_prefix`) on Redis or a database.
+- The default store lives in memory, per process. For several processes on one machine use `SQLiteStore("usage.sqlite")` (`store = "usage.sqlite"` in `[budget]`; standard library, atomic). For several machines, implement `UsageStore` (`get`, atomic `add`, `delete_prefix`, optionally `delete_idle`) on Redis or a database.
+- Session counters (and repeat detection) are forgotten after `session_idle_ttl` seconds without a call (default 24 h, `None` keeps them): a long-running server does not grow without end. User totals are kept; reset them with `reset(user=...)`, for example from a nightly job.
 - `count_failures=False` stops counting calls that raised.
 
 OWASP Top 10 for Agentic Applications: **ASI08** (cascading failures: runaway loops) and **ASI02** (tool misuse: costly APIs).
+
+## Stability
+
+From 1.0.0 this package follows [Semantic Versioning](https://semver.org/). The public API is everything exported in `__all__`, plus the `[budget]` section and the `UsageStore` protocol. Breaking changes come only in a new major version; something to be removed first warns (`DeprecationWarning`) for at least one minor release. Security fixes go to the latest minor release of the current major version (see [SECURITY.md](SECURITY.md)).
 
 ## License
 

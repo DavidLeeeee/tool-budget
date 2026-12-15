@@ -34,6 +34,21 @@ jobs:
           uv run coverage run -m pytest
           uv run coverage report --fail-under=100
 
+  test-windows:
+    name: test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Install (locked)
+        run: uv sync --locked
+      - name: Test (file locks and SQLite behave differently on Windows)
+        run: uv run pytest -q
+
   test-lowest:
     name: test (lowest supported versions)
     runs-on: ubuntu-latest

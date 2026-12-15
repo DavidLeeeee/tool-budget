@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar, cast
 
-from tool_budget.store import MemoryStore, UsageStore
+from tool_budget.store import MemoryStore, SQLiteStore, UsageStore
 
 logger = logging.getLogger("tool_budget")
 F = TypeVar("F", bound=Callable[..., Any])
@@ -33,8 +34,20 @@ LIMITS = (
 _INT_LIMITS = frozenset({"session_max_calls", "session_max_tokens", "user_max_calls", "user_max_tokens"})
 _TOOL_KEYS = frozenset({"cost", "session_max_calls", "user_max_calls"})
 _TOP_KEYS = frozenset(
-    {*LIMITS, "repeat_limit", "warn_at", "ask_at", "default_cost", "count_failures", "tools", "roles"}
+    {
+        *LIMITS,
+        "repeat_limit",
+        "warn_at",
+        "ask_at",
+        "default_cost",
+        "count_failures",
+        "tools",
+        "roles",
+        "store",
+        "session_idle_ttl",
+    }
 )
+_SWEEP_EVERY = 60.0
 _SEP = "\x1f"
 _ANON = "\x00anonymous"
 WarningHook = Callable[[Any, str, float], object]
@@ -175,6 +188,8 @@ class BudgetGate:
         roles: Mapping[str, Mapping[str, Any]] | None = None,
         store: UsageStore | None = None,
         on_warning: WarningHook | None = None,
+        session_idle_ttl: float | None = 86400.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         given = locals()
         self._limits: dict[str, float | None] = {
@@ -193,6 +208,12 @@ class BudgetGate:
         if on_warning is not None and not callable(on_warning):
             raise TypeError("on_warning must be callable")
         self._on_warning = on_warning
+        if session_idle_ttl is not None:
+            _number("session_idle_ttl", session_idle_ttl)
+        self._session_idle_ttl = session_idle_ttl
+        self._clock = clock
+        self._last_sweep = clock()
+        self._sweep_lock = threading.Lock()
         self._key = next(_KEYS)
         self._admitted: dict[int, tuple[Increment, ...]] = {}
         self._admitted_lock = threading.Lock()
@@ -224,7 +245,10 @@ class BudgetGate:
     def from_config(cls, section: Mapping[str, Any], **kwargs: Any) -> BudgetGate:
         """Build from the ``[budget]`` section of tooljigi.toml (or any mapping)."""
         _check_keys("[budget]", section, _TOP_KEYS)
-        return cls(**dict(section), **kwargs)
+        options = dict(section)
+        if isinstance(options.get("store"), str):
+            options["store"] = SQLiteStore(options["store"])
+        return cls(**options, **kwargs)
 
     # ------------------------------------------------------------------ helpers
 
@@ -307,6 +331,29 @@ class BudgetGate:
                     worst, label = fraction, name
         return worst, label
 
+    def sweep(self) -> int:
+        """Forget the counters of sessions idle for ``session_idle_ttl`` seconds (done every minute
+        while calls are counted). Needs a store with ``delete_idle`` (both built-in stores have it)."""
+        delete_idle = getattr(self._store, "delete_idle", None)
+        if self._session_idle_ttl is None or not callable(delete_idle):
+            return 0
+        removed = 0
+        for scope in ("s", "r"):
+            removed += int(delete_idle(scope + _SEP, self._session_idle_ttl))
+        return removed
+
+    def _maybe_sweep(self) -> None:
+        now = self._clock()
+        if now - self._last_sweep < _SWEEP_EVERY or not self._sweep_lock.acquire(blocking=False):
+            return
+        try:
+            self._last_sweep = now
+            self.sweep()
+        except Exception:
+            logger.exception("tool_budget: forgetting idle sessions failed")
+        finally:
+            self._sweep_lock.release()
+
     def _warn_if_near(self, ctx: Any) -> None:
         """Warn once usage (counted already) reaches ``warn_at`` but not yet the ``ask`` stage."""
         _, _, checks = self._limit_checks(ctx)
@@ -382,6 +429,7 @@ class BudgetGate:
             return {"verdict": "deny", "reason": problem}
         with self._admitted_lock:
             self._admitted[id(ctx)] = increments
+        self._maybe_sweep()
         worst, label = self._worst(checks, total)
         if worst >= self._warn_at and (self._ask_at is None or worst < self._ask_at):
             self._warn(ctx, label, worst)
@@ -403,6 +451,7 @@ class BudgetGate:
             return
         for key, amount in self._increments(ctx):
             self._store.add(key, amount)
+        self._maybe_sweep()
         self._warn_if_near(ctx)
 
     # ------------------------------------------------------------- usage API

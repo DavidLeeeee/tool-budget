@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0rc1] - 2026-12-15
+
+Release candidate for 1.0.0 (install with `pip install --pre`).
+
+### Added
+
+- `SQLiteStore` (standard library): counters shared by every process on one machine, with an atomic
+  upsert; `store = "usage.sqlite"` in `[budget]`. Tested with 4 processes making 120 calls against a
+  limit of 50: exactly 50 ran.
+- `session_idle_ttl` (default 24 h) and `BudgetGate.sweep()`: counters of sessions without calls for
+  that long are forgotten, checked at most once a minute.
+
+### Fixed
+
+- Session and repeat-detection counters were never removed, so a long-running server kept growing.
+
+### Stability
+
+From 1.0.0 this package follows Semantic Versioning; see "Stability" in the README.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
@@ -32,6 +52,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Standalone use without tooljigi: `check_call()`, `record_call()`, `scope()` and the `@limit` decorator.
 - `UsageStore` protocol with a thread-safe in-memory default.
 
-[Unreleased]: https://github.com/DavidLeeeee/tool-budget/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/DavidLeeeee/tool-budget/compare/v1.0.0rc1...HEAD
+[1.0.0rc1]: https://github.com/DavidLeeeee/tool-budget/compare/v0.2.0...v1.0.0rc1
 [0.2.0]: https://github.com/DavidLeeeee/tool-budget/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DavidLeeeee/tool-budget/releases/tag/v0.1.0
