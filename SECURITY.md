@@ -16,7 +16,16 @@ ask not to be.
 
 ## Supported versions
 
-Only the latest minor release receives security fixes.
+| Version | Security fixes |
+| --- | --- |
+| Latest 1.x minor release | Yes |
+| Previous 1.x minor release | Yes, for 6 months after the next minor release |
+| Older releases (all 0.x: they have known bypasses, listed in the CHANGELOG) | No: upgrade |
+
+- **Python:** every CPython version from 3.11 that has not reached its end of life. Support for a
+  Python version ends with the first minor release after its end of life.
+- **Deprecation:** before anything in the public API is removed, it raises `DeprecationWarning` for at
+  least one minor release and at least three months; it is removed only in a new major version.
 
 ## Scope
 

@@ -10,7 +10,7 @@ from tool_budget.budget import (
     BudgetGate,
     ToolRule,
 )
-from tool_budget.store import MemoryStore, SQLiteStore, UsageStore
+from tool_budget.store import MemoryStore, RedisStore, SQLiteStore, UsageStore
 
 __all__ = [
     "LIMITS",
@@ -20,6 +20,7 @@ __all__ = [
     "BudgetExceeded",
     "BudgetGate",
     "MemoryStore",
+    "RedisStore",
     "SQLiteStore",
     "ToolRule",
     "UsageStore",

@@ -45,6 +45,7 @@ _TOP_KEYS = frozenset(
         "roles",
         "store",
         "session_idle_ttl",
+        "user_window",
     }
 )
 _SWEEP_EVERY = 60.0
@@ -137,9 +138,31 @@ def _check_keys(where: str, section: Mapping[str, Any], allowed: frozenset[str])
         raise ValueError(f"{where}: unknown key(s) {unknown}; known: {sorted(allowed)}")
 
 
+def _plain(value: Any, depth: int = 0) -> Any:
+    """JSON containers for any mapping or sequence, so a read-only view hashes like a dict."""
+    if depth > 50:
+        return "<too deep>"
+    if isinstance(value, Mapping):
+        return {str(k): _plain(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(v, depth + 1) for v in value]
+    if isinstance(value, set | frozenset):
+        return sorted((_plain(v, depth + 1) for v in value), key=repr)
+    return value
+
+
 def _args_digest(args: Mapping[str, Any] | None) -> str:
-    text = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), default=repr)
+    """The same arguments in any key order, as a dict or a read-only mapping, give the same digest."""
+    text = json.dumps(_plain(args or {}), sort_keys=True, separators=(",", ":"), default=repr)
     return hashlib.sha256(text.encode()).hexdigest()[:32]
+
+
+def _id(value: str) -> str:
+    """A session, user or tool name as one key part: ``%``, the separator, ``@`` and NUL are
+    escaped, so no id can reach into another counter (``a<SEP>calls`` is not user ``a``)."""
+    if not any(c in value for c in "%@\x00" + _SEP):
+        return value
+    return value.replace("%", "%25").replace(_SEP, "%1F").replace("@", "%40").replace("\x00", "%00")
 
 
 def _key(*parts: str) -> str:
@@ -163,8 +186,12 @@ class BudgetGate:
     it runs, by adding first and then checking the new totals (rolled back if over a limit), so
     calls running at the same time cannot all slip under a limit. :meth:`record` then keeps or
     releases that count. With a combiner that has no ``admit`` step the call is counted in
-    :meth:`record`, as before. Missing session or user ids share one anonymous bucket. Role
-    overrides replace a limit; the most generous matching role wins.
+    :meth:`record`, as before. Missing session or user ids share one anonymous bucket.
+
+    A role override replaces the default limit for callers holding that role (it may be lower,
+    to restrict a role); when several of a caller's roles override the same limit, the highest
+    wins. Roles without an override do not count. ``user_window`` (seconds, e.g. 86400) makes
+    the ``user_*`` limits apply per window (fixed windows on the wall clock) instead of forever.
     """
 
     name = "budget"
@@ -189,13 +216,17 @@ class BudgetGate:
         store: UsageStore | None = None,
         on_warning: WarningHook | None = None,
         session_idle_ttl: float | None = 86400.0,
+        user_window: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         given = locals()
         self._limits: dict[str, float | None] = {
             name: _optional(name, given[name], integer=name in _INT_LIMITS) for name in LIMITS
         }
         self._repeat_limit = None if repeat_limit is None else int(_number("repeat_limit", repeat_limit, integer=True))
+        if self._repeat_limit == 0:
+            raise ValueError("repeat_limit must be at least 1 (leave it out to allow any number of repeats)")
         self._warn_at = _fraction("warn_at", warn_at)
         self._ask_at = None if ask_at is None else _fraction("ask_at", ask_at)
         if self._ask_at is not None and self._ask_at < self._warn_at:
@@ -211,6 +242,10 @@ class BudgetGate:
         if session_idle_ttl is not None:
             _number("session_idle_ttl", session_idle_ttl)
         self._session_idle_ttl = session_idle_ttl
+        if user_window is not None and _number("user_window", user_window) < 1:
+            raise ValueError("user_window must be at least 1 second")
+        self._user_window = user_window
+        self._wall_clock = wall_clock
         self._clock = clock
         self._last_sweep = clock()
         self._sweep_lock = threading.Lock()
@@ -268,10 +303,16 @@ class BudgetGate:
         user = getattr(principal, "id", None)
         roles = tuple(str(r) for r in (getattr(principal, "roles", None) or ()))
         return (
-            session if isinstance(session, str) and session else _ANON,
-            user if isinstance(user, str) and user else _ANON,
+            _id(session) if isinstance(session, str) and session else _ANON,
+            _id(user) if isinstance(user, str) and user else _ANON,
             roles,
         )
+
+    def _user(self, user: str) -> tuple[str, str]:
+        """Scope and id of a user's counters: with ``user_window``, a new bucket every window."""
+        if self._user_window is None:
+            return "u", user
+        return "w", f"{int(self._wall_clock() // self._user_window)}@{user}"
 
     def _cost(self, tool: str) -> float:
         rule = self._tools.get(tool)
@@ -289,34 +330,38 @@ class BudgetGate:
         """(tool, session) and every limit as (label, counter key, what one call adds, limit)."""
         tool = str(getattr(ctx, "tool", ""))
         session, user, roles = self._who(ctx)
+        scope, uid = self._user(user)
         limits = self._limits_for(roles)
         cost = self._cost(tool)
         checks: list[tuple[str, str, float, float | None]] = [
             ("session_max_calls", _key("s", session, "calls"), 1, limits["session_max_calls"]),
             ("session_max_cost", _key("s", session, "cost"), cost, limits["session_max_cost"]),
             ("session_max_tokens", _key("s", session, "tokens"), 0, limits["session_max_tokens"]),
-            ("user_max_calls", _key("u", user, "calls"), 1, limits["user_max_calls"]),
-            ("user_max_cost", _key("u", user, "cost"), cost, limits["user_max_cost"]),
-            ("user_max_tokens", _key("u", user, "tokens"), 0, limits["user_max_tokens"]),
+            ("user_max_calls", _key(scope, uid, "calls"), 1, limits["user_max_calls"]),
+            ("user_max_cost", _key(scope, uid, "cost"), cost, limits["user_max_cost"]),
+            ("user_max_tokens", _key(scope, uid, "tokens"), 0, limits["user_max_tokens"]),
         ]
         rule = self._tools.get(tool)
         if rule is not None:
-            checks.append((f"{tool}.session_max_calls", _key("s", session, "tool", tool), 1, rule.session_max_calls))
-            checks.append((f"{tool}.user_max_calls", _key("u", user, "tool", tool), 1, rule.user_max_calls))
+            name = _id(tool)
+            checks.append((f"{tool}.session_max_calls", _key("s", session, "tool", name), 1, rule.session_max_calls))
+            checks.append((f"{tool}.user_max_calls", _key(scope, uid, "tool", name), 1, rule.user_max_calls))
         return tool, session, checks
 
     def _increments(self, ctx: Any) -> tuple[Increment, ...]:
         """The counters one finished call adds to."""
         tool = str(getattr(ctx, "tool", ""))
         session, user, _ = self._who(ctx)
+        scope, uid = self._user(user)
+        name = _id(tool)
         cost = self._cost(tool)
-        adds: list[Increment] = [(_key("s", session, "calls"), 1), (_key("u", user, "calls"), 1)]
+        adds: list[Increment] = [(_key("s", session, "calls"), 1), (_key(scope, uid, "calls"), 1)]
         if cost:
-            adds += [(_key("s", session, "cost"), cost), (_key("u", user, "cost"), cost)]
+            adds += [(_key("s", session, "cost"), cost), (_key(scope, uid, "cost"), cost)]
         adds += [
-            (_key("s", session, "tool", tool), 1),
-            (_key("u", user, "tool", tool), 1),
-            (_key("r", session, tool, _args_digest(getattr(ctx, "args", None))), 1),
+            (_key("s", session, "tool", name), 1),
+            (_key(scope, uid, "tool", name), 1),
+            (_key("r", session, name, _args_digest(getattr(ctx, "args", None))), 1),
         ]
         return tuple(adds)
 
@@ -335,11 +380,14 @@ class BudgetGate:
         """Forget the counters of sessions idle for ``session_idle_ttl`` seconds (done every minute
         while calls are counted). Needs a store with ``delete_idle`` (both built-in stores have it)."""
         delete_idle = getattr(self._store, "delete_idle", None)
-        if self._session_idle_ttl is None or not callable(delete_idle):
+        if not callable(delete_idle):
             return 0
         removed = 0
-        for scope in ("s", "r"):
-            removed += int(delete_idle(scope + _SEP, self._session_idle_ttl))
+        if self._session_idle_ttl is not None:
+            for scope in ("s", "r"):
+                removed += int(delete_idle(scope + _SEP, self._session_idle_ttl))
+        if self._user_window is not None:  # buckets of past windows are idle once their window ended
+            removed += int(delete_idle("w" + _SEP, self._user_window))
         return removed
 
     def _maybe_sweep(self) -> None:
@@ -382,7 +430,7 @@ class BudgetGate:
                 worst, worst_label = fraction, label
 
         if self._repeat_limit is not None:
-            seen = get(_key("r", session, tool, _args_digest(getattr(ctx, "args", None))))
+            seen = get(_key("r", session, _id(tool), _args_digest(getattr(ctx, "args", None))))
             if seen >= self._repeat_limit:
                 return {"verdict": "deny", "reason": f"repeated_call:{tool} ({_fmt(seen)} identical calls)"}
 
@@ -462,27 +510,28 @@ class BudgetGate:
         """Count model usage (tokens, money) that did not come from a tool call."""
         tokens = int(_number("tokens", tokens, integer=True))
         cost = _number("cost", cost)
-        for scope, ident in (("s", session), ("u", user)):
-            bucket = ident if ident else _ANON
+        for scope, ident in (("s", _id(session) if session else _ANON), self._user(_id(user) if user else _ANON)):
             if tokens:
-                self._store.add(_key(scope, bucket, "tokens"), tokens)
+                self._store.add(_key(scope, ident, "tokens"), tokens)
             if cost:
-                self._store.add(_key(scope, bucket, "cost"), cost)
+                self._store.add(_key(scope, ident, "cost"), cost)
 
     def usage(self, *, session: str | None = None, user: str | None = None) -> dict[str, float]:
         """Current counters for one session or one user."""
         if (session is None) == (user is None):
             raise ValueError("pass exactly one of session= or user=")
-        scope, ident = ("s", session) if session is not None else ("u", user)
-        return {name: self._store.get(_key(scope, str(ident), name)) for name in ("calls", "cost", "tokens")}
+        scope, ident = ("s", _id(session)) if session is not None else self._user(_id(str(user)))
+        return {name: self._store.get(_key(scope, ident, name)) for name in ("calls", "cost", "tokens")}
 
     def reset(self, *, session: str | None = None, user: str | None = None) -> None:
         """Forget the usage of one session and/or one user."""
         if session is not None:
-            self._store.delete_prefix(_key("s", session) + _SEP)
-            self._store.delete_prefix(_key("r", session) + _SEP)
+            self._store.delete_prefix(_key("s", _id(session)) + _SEP)
+            self._store.delete_prefix(_key("r", _id(session)) + _SEP)
         if user is not None:
-            self._store.delete_prefix(_key("u", user) + _SEP)
+            self._store.delete_prefix(_key("u", _id(user)) + _SEP)
+            if self._user_window is not None:
+                self._store.delete_prefix(_key(*self._user(_id(user))) + _SEP)
 
     # -------------------------------------------------------- standalone API
 

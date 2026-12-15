@@ -10,6 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Release candidate for 1.0.0 (install with `pip install --pre`).
 
+### Security
+
+- Through tooljigi 0.3 the repeat check hashed arguments with `repr` (tooljigi passed a read-only
+  mapping JSON could not encode), so the same call with its keys in another order slipped past
+  `repeat_limit`. Arguments are now turned into plain JSON first (tooljigi 1.0 also passes a dict).
+- A session, user or tool id containing the key separator could reach another counter
+  (`reset(session="victim\x1fcalls")` also cleared session `victim`). Ids are now escaped.
+
 ### Added
 
 - `SQLiteStore` (standard library): counters shared by every process on one machine, with an atomic
@@ -17,6 +25,16 @@ Release candidate for 1.0.0 (install with `pip install --pre`).
   limit of 50: exactly 50 ran.
 - `session_idle_ttl` (default 24 h) and `BudgetGate.sweep()`: counters of sessions without calls for
   that long are forgotten, checked at most once a minute.
+- `user_window` (seconds): `user_*` limits per day, hour, ... (fixed windows), on the existing store
+  protocol; past windows are swept.
+- `RedisStore(client)`: counters shared by several machines (`INCRBYFLOAT`; bring your own redis
+  client, optional `key_ttl`).
+
+### Changed
+
+- `repeat_limit = 0` (which denied every call) is refused; leave it out for no limit.
+- Docs: a role override replaces the default (it may be lower); the highest of a caller's overrides
+  wins. The README said "most generous", which read as if a lower override could not apply.
 
 ### Fixed
 
@@ -24,7 +42,7 @@ Release candidate for 1.0.0 (install with `pip install --pre`).
 
 ### Stability
 
-From 1.0.0 this package follows Semantic Versioning; see "Stability" in the README.
+From 1.0.0 this package follows Semantic Versioning; see "Stability" in the README. SECURITY.md: the previous minor release also gets security fixes for six months; deprecation and Python support rules are written down. Reason codes are part of the API.
 
 ## [0.2.0] - 2026-12-15
 

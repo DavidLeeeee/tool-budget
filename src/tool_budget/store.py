@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-__all__ = ["SEPARATOR", "MemoryStore", "SQLiteStore", "UsageStore"]
+__all__ = ["SEPARATOR", "MemoryStore", "RedisStore", "SQLiteStore", "UsageStore"]
 
 SEPARATOR = "\x1f"
 """Separates the parts of a counter key: ``scope SEP id SEP name ...``."""
@@ -148,3 +148,46 @@ class SQLiteStore:
             db.executemany("DELETE FROM usage WHERE key = ?", [(k,) for k in doomed])
             db.execute("COMMIT")
         return len(doomed)
+
+
+def _glob_escape(text: str) -> str:
+    """Escape Redis glob characters, so a prefix matches only itself."""
+    return "".join("\\" + c if c in "*?[]\\" else c for c in text)
+
+
+class RedisStore:
+    """Counters in Redis, shared by every machine. Pass your own client (``redis.Redis(...)``):
+    tool-budget does not depend on the redis package.
+
+    ``add`` is ``INCRBYFLOAT`` (atomic). Keys are prefixed with ``namespace``. ``key_ttl``
+    (seconds) lets Redis drop a counter not changed for that long; set it well above
+    ``session_idle_ttl`` and ``user_window`` (user totals without a window then also expire),
+    or leave it out and run :meth:`BudgetGate.reset` yourself.
+    """
+
+    def __init__(self, client: object, *, namespace: str = "tool-budget:", key_ttl: float | None = None) -> None:
+        for method in ("get", "incrbyfloat", "scan_iter", "delete"):
+            if not callable(getattr(client, method, None)):
+                raise TypeError(f"client needs a {method}() method (a redis.Redis client)")
+        if key_ttl is not None and key_ttl < 1:
+            raise ValueError("key_ttl must be at least 1 second")
+        self._client: object = client
+        self._namespace = namespace
+        self._ttl = None if key_ttl is None else int(key_ttl)
+
+    def get(self, key: str) -> float:
+        value = self._client.get(self._namespace + key)  # type: ignore[attr-defined]
+        return float(value) if value is not None else 0.0
+
+    def add(self, key: str, amount: float) -> float:
+        full = self._namespace + key
+        value = float(self._client.incrbyfloat(full, amount))  # type: ignore[attr-defined]
+        if self._ttl is not None:
+            self._client.expire(full, self._ttl)  # type: ignore[attr-defined]
+        return value
+
+    def delete_prefix(self, prefix: str) -> None:
+        pattern = _glob_escape(self._namespace + prefix) + "*"
+        keys = list(self._client.scan_iter(match=pattern))  # type: ignore[attr-defined]
+        if keys:
+            self._client.delete(*keys)  # type: ignore[attr-defined]
